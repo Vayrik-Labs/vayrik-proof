@@ -1,0 +1,11 @@
+default_permissions = "strict"
+
+[permissions.strict]
+extends = ":workspace"
+
+[permissions.strict.filesystem]
+glob_scan_max_depth = 3
+"~/.ssh" = "deny"
+
+[permissions.strict.filesystem.":workspace_roots"]
+"**/*.env" = "deny"

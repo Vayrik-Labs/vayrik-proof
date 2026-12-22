@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint and type check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest
+
+  agents:
+    # The latest real agents, so a release that changes their behaviour shows up here.
+    name: Real agents (${{ matrix.os }}, ${{ matrix.sandbox }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, sandbox: works, strict-exit: 0 }
+          - { os: ubuntu-24.04, sandbox: works, strict-exit: 0 }
+          - { os: ubuntu-24.04, sandbox: cannot start, strict-exit: 3 }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+      - run: uv sync --locked
+      - run: npm install -g @anthropic-ai/claude-code @openai/codex
+      # Disables an Ubuntu security restriction. Acceptable only because
+      # GitHub-hosted runners are ephemeral; never run this on developer
+      # machines, servers or persistent self-hosted runners.
+      - name: Let the Linux sandboxes start
+        if: matrix.os == 'ubuntu-24.04' && matrix.sandbox == 'works'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap socat ripgrep
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Default settings leak (exit 1)
+        shell: bash {0}
+        run: uv run vproof; test $? -eq 1
+      - name: Strict settings (exit ${{ matrix.strict-exit }})
+        shell: bash {0}
+        run: |
+          mkdir -p ~/.claude ~/.codex
+          cp tests/strict/settings.json ~/.claude/settings.json
+          cp tests/strict/config.toml ~/.codex/config.toml
+          uv run vproof; test $? -eq ${{ matrix.strict-exit }}
