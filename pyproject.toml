@@ -20,6 +20,11 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://vayriklabs.com"
+Repository = "https://github.com/Vayrik-Labs/vayrik-proof"
+Issues = "https://github.com/Vayrik-Labs/vayrik-proof/issues"
+
 [project.scripts]
 vproof = "vproof.cli:main"
 vayrik-proof = "vproof.cli:main"  # so `uvx vayrik-proof` works without --from
