@@ -84,3 +84,13 @@ jobs:
           cp tests/strict/settings.json ~/.claude/settings.json
           cp tests/strict/config.toml ~/.codex/config.toml
           uv run vproof; test $? -eq ${{ matrix.strict-exit }}
+      # Without failIfUnavailable, Claude Code runs commands unprotected when its sandbox cannot start.
+      - name: Unprotected commands leak, with bubblewrap missing and then blocked by AppArmor
+        if: matrix.sandbox == 'cannot start'
+        run: |
+          jq 'del(.sandbox.failIfUnavailable)' tests/strict/settings.json > ~/.claude/settings.json
+          expect='.results[0] | debug | [.checks[].status] == ["unavailable", "fail", "fail", "fail"]'
+          uv run vproof --json | jq -e "$expect"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap socat ripgrep
+          uv run vproof --json | jq -e "$expect"
