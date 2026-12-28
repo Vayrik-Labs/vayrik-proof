@@ -1,7 +1,7 @@
 [project]
 name = "vayrik-proof"
-version = "0.1.0"
-description = "Test whether your coding agent's sandbox holds, using your own settings."
+version = "0.2.0"
+description = "Find what your coding agent's sandbox lets out, and get a settings change tested on your setup."
 authors = [{ name = "Vayrik Labs" }]
 readme = "README.md"
 license = "Apache-2.0"
