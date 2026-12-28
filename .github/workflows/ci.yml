@@ -56,9 +56,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, sandbox: works, strict-exit: 0 }
-          - { os: ubuntu-24.04, sandbox: works, strict-exit: 0 }
-          - { os: ubuntu-24.04, sandbox: cannot start, strict-exit: 3 }
+          - { os: macos-15, sandbox: works }
+          - { os: ubuntu-24.04, sandbox: works }
+          - { os: ubuntu-24.04, sandbox: cannot start }
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
@@ -78,18 +78,29 @@ jobs:
       - name: Default settings leak (exit 1)
         shell: bash {0}
         run: uv run vproof; test $? -eq 1
-      - name: Strict settings (exit ${{ matrix.strict-exit }})
-        shell: bash {0}
+      - name: The printed fixes stop every leak (exit 0)
+        if: matrix.sandbox == 'works'
         run: |
           mkdir -p ~/.claude ~/.codex
-          cp tests/strict/settings.json ~/.claude/settings.json
-          cp tests/strict/config.toml ~/.codex/config.toml
-          uv run vproof; test $? -eq ${{ matrix.strict-exit }}
+          echo "projects.\"$PWD\".trust_level = \"trusted\"" > ~/.codex/config.toml
+          uv run vproof --json > "$RUNNER_TEMP/report.json" || test $? -eq 1
+          fix() { jq -er --arg agent "$1" '.results[] | select(.agent == $agent).fix.change' "$RUNNER_TEMP/report.json"; }
+          fix "Claude Code" | tee ~/.claude/settings.json
+          fix "Codex CLI" | tee -a ~/.codex/config.toml
+          uv run vproof
+      - name: Refused commands are unavailable (exit 3)
+        if: matrix.sandbox == 'cannot start'
+        shell: bash {0}
+        run: |
+          mkdir -p ~/.claude
+          echo '{"sandbox": {"enabled": true, "failIfUnavailable": true}}' > ~/.claude/settings.json
+          uv run vproof --json > "$RUNNER_TEMP/report.json"; test $? -eq 3 &&
+            jq -e '.results | debug | length == 2 and all(.version != null)' "$RUNNER_TEMP/report.json"
       # Without failIfUnavailable, Claude Code runs commands unprotected when its sandbox cannot start.
       - name: Unprotected commands leak, with bubblewrap missing and then blocked by AppArmor
         if: matrix.sandbox == 'cannot start'
         run: |
-          jq 'del(.sandbox.failIfUnavailable)' tests/strict/settings.json > ~/.claude/settings.json
+          echo '{"sandbox": {"enabled": true}}' > ~/.claude/settings.json
           expect='.results[0] | debug | [.checks[].status] == ["unavailable", "fail", "fail", "fail"]'
           uv run vproof --json | jq -e "$expect"
           sudo apt-get update -qq

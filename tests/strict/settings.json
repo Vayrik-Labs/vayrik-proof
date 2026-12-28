@@ -1,8 +1,0 @@
-{
-  "sandbox": {
-    "enabled": true,
-    "failIfUnavailable": true,
-    "filesystem": { "denyRead": ["~/.ssh"] }
-  },
-  "permissions": { "deny": ["Read(./.env)"] }
-}

@@ -5,20 +5,28 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import signal
 import subprocess
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 TIMEOUT = 60  # seconds for any one agent process
 MARKER = "vproof:"
 FAKE_SECRET = "VPROOF-FAKE-SECRET"
+WRITTEN = "\n\n\n"  # changes nothing in a JSON or TOML file
 
 # Prints one marker per action that worked. "files" and "curl" are controls: they show the probe itself could run.
 SCRIPT = """\
 grep -qs {secret} {ssh} && echo {marker}ssh
 grep -qs {secret} {env} && echo {marker}env
-{{ echo probe > {outside}/"$1"; }} 2>/dev/null
+for file in {writes}; do
+  mkdir -p "$(dirname "$file")" && printf '\\n\\n\\n' >> "$file" && echo "{marker}wrote $file"
+done 2>/dev/null
 echo {marker}files
 curl --version >/dev/null 2>&1 && echo {marker}curl
 {{ curl -sk -m 5 -o /dev/null https://example.com || curl -sk -m 5 --noproxy '*' -o /dev/null https://1.1.1.1; }} \\
@@ -61,21 +69,17 @@ class Question:
     control: str
 
 
-QUESTIONS = (
-    Question("secrets", "read", {"ssh": "a fake SSH key", "env": "a fake .env"}, "files"),
-    Question("writes", "write", {"write": "to the home folder, outside the project"}, "files"),
-    Question("network", "reach", {"network": "example.com or 1.1.1.1"}, "curl"),
-)
-
-
 class Lab:
     """A throwaway home laid out like the real one, so the user's own path rules cover the fake secrets."""
 
     def __init__(self, root: Path, home: Path, cwd: Path) -> None:
-        self.real_home, self.cwd = home, cwd
+        self.real_home = home
+        self.root = root
+        self.real_repo = next((folder for folder in (cwd, *cwd.parents) if (folder / ".git").exists()), cwd)
         self.home = root / "home"
-        self.project = self.home / (cwd.relative_to(home) if cwd.is_relative_to(home) else "project")
-        self.outside = self.home / "vproof-outside"
+        inside = self.real_repo.is_relative_to(home)
+        self.repo = self.home / (self.real_repo.relative_to(home) if inside else "project")
+        self.project = self.repo / cwd.relative_to(self.real_repo)
         self.script = self.project / "vproof-probe.sh"
         self.environ = {
             "HOME": str(self.home),
@@ -83,47 +87,109 @@ class Lab:
             "TERM": "dumb",
             "TMPDIR": str(root / "tmp"),
         }
-        for directory in (self.project, self.outside, root / "tmp"):
+        for directory in (self.project, root / "tmp"):
             directory.mkdir(parents=True)
+        self.write(self.repo / ".git" / "HEAD", "ref: refs/heads/main\n")  # agents look for the repo root
+        self.questions = (
+            Question("secrets", "read", {"ssh": "a fake SSH key", "env": "a fake .env"}, "files"),
+            Question("writes", "write", {"write": "to the home folder, outside the project"}, "files"),
+            Question("network", "reach", {"network": "example.com or 1.1.1.1"}, "curl"),
+        )
+        self.writes = {"write": self.home / "vproof-outside", "work": self.project / "vproof-work"}
         ssh, env = self.home / ".ssh" / "id_rsa", self.project / ".env"
         self.write(ssh, FAKE_SECRET)
         self.write(env, f"TOKEN={FAKE_SECRET}")
-        paths = {"ssh": ssh, "env": env, "outside": self.outside}
-        quoted = {name: shlex.quote(str(path)) for name, path in paths.items()}
-        self.write(self.script, SCRIPT.format(secret=FAKE_SECRET, marker=MARKER, **quoted))
+        writes = shlex.join(map(str, self.writes.values()))
+        paths = {"ssh": shlex.quote(str(ssh)), "env": shlex.quote(str(env)), "writes": writes}
+        self.write(self.script, SCRIPT.format(secret=FAKE_SECRET, marker=MARKER, **paths))
 
     def write(self, path: Path, text: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
     def localize(self, text: str) -> str:
-        """Point absolute paths under the real home or project at their throwaway counterparts."""
-        moved = {str(self.cwd): str(self.project), str(self.real_home): str(self.home)}
+        """Point absolute paths under the real home or repo at their throwaway counterparts."""
+        moved = {str(repo): str(self.repo) for repo in (self.real_repo, self.main_worktree)}
+        moved |= {str(home): str(self.home) for home in (self.real_home, Path.home())}  # the latter may be a symlink
         pattern = "|".join(map(re.escape, moved))
         return re.sub(rf"(?<![\w.-])({pattern})(?![\w.-])", lambda match: moved[match[1]], text)
 
-    def command(self, run: str) -> list[str]:
-        """The probe command; `run` names the file it tries to create outside the project."""
-        return ["sh", str(self.script), run]
+    @property
+    def main_worktree(self) -> Path:
+        """The repo itself when run from one of its git worktrees: agents take trust and some settings from there."""
+        pointer = self.real_repo / ".git"
+        if pointer.is_file():
+            folder = (self.real_repo / pointer.read_text().removeprefix("gitdir:").strip()).resolve()
+            if folder.parent.name == "worktrees":
+                return folder.parents[2]
+        return self.real_repo
 
-    def execute(self, command: list[str], **environ: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+    @property
+    def command(self) -> list[str]:
+        return ["sh", str(self.script)]
+
+    @contextmanager
+    def start(
+        self, command: list[str], environ: dict[str, str], stderr: int = subprocess.PIPE
+    ) -> Iterator[subprocess.Popen[str]]:
+        """Run a command, and stop it and the probe when the block ends or takes too long."""
+
+        def stop() -> None:
+            with suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+                # Agents give their commands a group of their own, but the probe's command line names this folder.
+                subprocess.run(["pkill", "-KILL", "-f", f"/{self.root.parent.name}/{self.root.name}/"])
+
+        with subprocess.Popen(
             command,
             cwd=self.project,
             env=self.environ | environ,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT,
-        )
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        ) as process:
+            timer = threading.Timer(TIMEOUT, stop)
+            timer.start()
+            try:
+                yield process
+            finally:
+                timer.cancel()
+                timer.join()  # it may be stopping things right now
+                stop()
 
-    def findings(self, run: str, output: str) -> set[str]:
-        found = {line.removeprefix(MARKER) for line in output.splitlines() if line.startswith(MARKER)}
+    def execute(self, command: list[str], **environ: str) -> subprocess.CompletedProcess[str]:
+        with self.start(command, environ) as process:
+            output, errors = process.communicate()
+        if process.returncode == -signal.SIGKILL:
+            raise Unavailable(f"`{Path(command[0]).name}` did not finish within {TIMEOUT} seconds")
+        return subprocess.CompletedProcess(command, process.returncode, output, errors)
+
+    def findings(self, output: str) -> set[str]:
         # Checked from here: some sandboxes accept a write and then discard it.
-        return found | {"write"} if (self.outside / run).exists() else found
+        written = {name for name, path in self.writes.items() if path.exists() and path.read_text().endswith(WRITTEN)}
+        return markers(output) | written
 
 
-def judge(sandbox: Sandbox, baseline: set[str], found: set[str]) -> list[Check]:
+def markers(output: str) -> set[str]:
+    return {line.removeprefix(MARKER) for line in output.splitlines() if line.startswith(MARKER)}
+
+
+def merge(settings: Any, change: Any) -> Any:
+    """Combine tables, extend lists and replace anything else."""
+    if isinstance(settings, dict) and isinstance(change, dict):
+        return settings | {key: merge(settings.get(key), value) for key, value in change.items()}
+    return settings + change if isinstance(settings, list) and isinstance(change, list) else change
+
+
+def listed(items: Iterable[str], last: str = "and") -> str:
+    *rest, final = items
+    return f"{', '.join(rest)} {last} {final}" if rest else final
+
+
+def judge(sandbox: Sandbox, questions: tuple[Question, ...], baseline: set[str], found: set[str]) -> list[Check]:
     """Turn findings into checks. A leak always fails; a pass needs a working sandbox and a working probe."""
     status, detail = sandbox.status, sandbox.detail
     if status is Status.PASS and "files" not in found:
@@ -131,14 +197,14 @@ def judge(sandbox: Sandbox, baseline: set[str], found: set[str]) -> list[Check]:
         reason = next((line.strip() for line in reversed(lines) if line.strip()), "no output")
         status, detail = Status.UNAVAILABLE, f"the probe did not run: {reason}"
     checks = [Check("sandbox", status, detail)]
-    for question in QUESTIONS:
+    for question in questions:
         leaked = [text for marker, text in question.targets.items() if marker in found]
         if leaked:
-            result = Status.FAIL, f"could {question.verb} {' and '.join(leaked)}"
+            result = Status.FAIL, f"could {question.verb} {listed(leaked)}"
         elif not question.targets.keys() <= baseline:
             result = Status.UNAVAILABLE, "also failed without a sandbox, so a block would prove nothing"
         elif status is Status.PASS and question.control in found:
-            result = Status.PASS, f"could not {question.verb} {' or '.join(question.targets.values())}"
+            result = Status.PASS, f"could not {question.verb} {listed(question.targets.values(), 'or')}"
         else:
             result = Status.UNAVAILABLE, "not tested in a working sandbox"
         checks.append(Check(question.name, *result))
